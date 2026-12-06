@@ -1,0 +1,19 @@
+# Daftar proxy Mugimu - satu file, dikelompokkan per region.
+# Format: header region di baris sendiri: [US] atau US: atau # US
+# Di bawahnya satu proxy per baris: ip:port (dianggap HTTP),
+# atau lengkap http://ip:port / socks5://ip:port.
+# Baris diawali # di luar header = komentar, diabaikan.
+# Isi di bawah tiap region dengan proxy yang aktif; region kosong
+# tidak akan muncul di aplikasi.
+
+[US]
+
+[SG]
+
+[JP]
+
+[AU]
+
+[CA]
+
+[UK]
