@@ -1,11 +1,20 @@
 // Mugimu proxy checker — Cloudflare Worker + Durable Object.
 //
 // Cara kerja:
-// - Durable Object `ProxyChecker` bangun tiap 30 detik (alarm).
+// - Durable Object `ProxyChecker` bangun tiap 30 detik (alarm); satu siklus
+//   selesai dulu baru alarm berikutnya dijadwalkan, jadi siklus tidak
+//   bertumpuk.
 // - Ia mengambil daftar mentah dari RAW_LIST_URL (repo batarok/mugimu-proxy),
 //   lalu mengecek tiap proxy lewat koneksi TCP (cloudflare:sockets).
-// - Proxy yang tidak aktif disingkirkan sementara dari hasil; yang aktif
-//   tetap tampil. Hasil disimpan di storage Durable Object.
+// - Batas Cloudflare: maksimal 6 koneksi socket simultan per isolate, jadi
+//   cek berjalan dalam antrean batch 6. Untuk 79 proxy dengan timeout 5
+//   detik, satu siklus worst-case ±70 detik (79/6 ≈ 14 giliran × 5 detik),
+//   BUKAN 30 detik.
+// - Proxy yang gagal TIDAK langsung dihapus (bukan hard-remove): ia tetap
+//   tampil sebagai last-known-good selama gagal < 3 siklus berturut-turut
+//   dan terakhir aktif < 10 menit. Baru setelah itu ia disingkirkan sampai
+//   hidup lagi.
+// - Hasil disimpan di storage Durable Object.
 // - Endpoint:
 //   GET /proxy-list.txt  -> daftar per region, hanya proxy aktif
 //                           (format sama seperti proxy-list.txt, tempel
@@ -17,7 +26,11 @@ import { connect } from 'cloudflare:sockets';
 
 const CHECK_INTERVAL_MS = 30_000;
 const CHECK_TIMEOUT_MS = 5_000;
-const CONCURRENCY = 20;
+// Batas socket simultan Cloudflare per isolate (koreksi review: bukan 20).
+const CONCURRENCY = 6;
+// Proxy gagal tetap tampil sebagai last-known-good selama di bawah batas ini.
+const MAX_FAIL_STREAK = 3;
+const LAST_KNOWN_GOOD_MAX_AGE_MS = 10 * 60_000;
 const RAW_LIST_URL =
   'https://raw.githubusercontent.com/batarok/mugimu-proxy/main/proxy-list.txt';
 
@@ -127,11 +140,19 @@ async function runChecks(regions) {
 }
 
 function renderActiveList(regions, results) {
-  const lines = ['# Proxy aktif Mugimu (dicek otomatis tiap 30 detik)'];
+  const now = Date.now();
+  const lines = [
+    '# Proxy aktif Mugimu (dicek otomatis; siklus worst-case ±70 detik)',
+    '# Proxy yang baru gagal masih tampil sebagai last-known-good (< 3 gagal beruntun, < 10 menit)',
+  ];
   for (const [region, list] of regions) {
     const active = list.filter((value) => {
       const r = results.get(`${region}|${value}`);
-      return r && r.ok;
+      if (!r) return false;
+      if (r.ok) return true;
+      // Last-known-good, bukan hard-remove.
+      const lastOkAge = r.last_ok_at ? now - Date.parse(r.last_ok_at) : Infinity;
+      return r.fail_streak < MAX_FAIL_STREAK && lastOkAge < LAST_KNOWN_GOOD_MAX_AGE_MS;
     });
     if (!active.length) continue;
     lines.push(`[${region}]`, ...active);
@@ -162,17 +183,39 @@ export class ProxyChecker {
       if (!resp.ok) throw new Error(`daftar mentah HTTP ${resp.status}`);
       const regions = parseGroupedList(await resp.text());
       const results = await runChecks(regions);
+      const prev = (await this.state.storage.get('status')) || { regions: {} };
+      const prevByKey = new Map();
+      for (const [region, list] of Object.entries(prev.regions || {})) {
+        for (const entry of list || []) {
+          if (entry && entry.value) prevByKey.set(`${region}|${entry.value}`, entry);
+        }
+      }
+      const nowIso = new Date().toISOString();
+      const merged = new Map();
+      for (const [key, r] of results) {
+        const old = prevByKey.get(key) || {};
+        if (r.ok) {
+          merged.set(key, { ...r, last_ok_at: nowIso, fail_streak: 0 });
+        } else {
+          merged.set(key, {
+            ...r,
+            last_ok_at: old.last_ok_at || null,
+            fail_streak: (old.fail_streak || 0) + 1,
+          });
+        }
+      }
       const status = {
-        checked_at: new Date().toISOString(),
+        checked_at: nowIso,
+        concurrency: CONCURRENCY,
         regions: Object.fromEntries(
           [...regions.entries()].map(([region, list]) => [
             region,
-            list.map((value) => results.get(`${region}|${value}`)),
+            list.map((value) => merged.get(`${region}|${value}`)),
           ]),
         ),
       };
       await this.state.storage.put('status', status);
-      await this.state.storage.put('active_list', renderActiveList(regions, results));
+      await this.state.storage.put('active_list', renderActiveList(regions, merged));
     } catch (err) {
       await this.state.storage.put('last_error', String(err && err.message || err));
     }
